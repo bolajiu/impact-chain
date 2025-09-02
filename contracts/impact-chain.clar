@@ -88,3 +88,113 @@
 (define-private (get-last-milestone (beneficiary-id uint))
   (var-get utilization-count)
 )
+
+;; ACCESS CONTROL MANAGEMEN
+
+;; Assigns role to user with comprehensive validation (owner only)
+(define-public (set-role
+    (user principal)
+    (new-role uint)
+  )
+  (let ((existing-role (default-to u0 (get role (map-get? roles { user: user })))))
+    (if (and
+        (is-eq tx-sender (var-get contract-owner))
+        (<= new-role ROLE-BENEFICIARY)
+        (not (is-eq user tx-sender)) ;; Prevent privilege escalation
+        (or
+          (is-eq new-role ROLE-ADMIN)
+          (is-eq new-role ROLE-MODERATOR)
+          (is-eq new-role ROLE-BENEFICIARY)
+        )
+      )
+      (ok (map-set roles { user: user } { role: new-role }))
+      ERR-NOT-AUTHORIZED
+    )
+  )
+)
+
+;; Revokes user permissions with safety checks (owner only)
+(define-public (remove-role (user principal))
+  (if (and
+      (is-eq tx-sender (var-get contract-owner))
+      (is-some (map-get? roles { user: user }))
+      (not (is-eq user tx-sender)) ;; Prevent self-lockout
+    )
+    (ok (map-delete roles { user: user }))
+    ERR-NOT-AUTHORIZED
+  )
+)
+;; BENEFICIARY REGISTRY MANAGEMEN
+
+;; Registers new charity beneficiary with validation (moderator+ access)
+(define-public (register-beneficiary
+    (name (string-utf8 50))
+    (description (string-utf8 255))
+    (target-amount uint)
+  )
+  (let ((beneficiary-id (+ (var-get beneficiary-count) u1)))
+    (if (and
+        (is-authorized tx-sender ROLE-MODERATOR)
+        (> (len name) u0)
+        (> (len description) u0)
+        (> target-amount u0)
+      )
+      (begin
+        (map-set beneficiaries { id: beneficiary-id } {
+          name: name,
+          description: description,
+          target-amount: target-amount,
+          received-amount: u0,
+          status: "active",
+        })
+        (var-set beneficiary-count beneficiary-id)
+        (ok beneficiary-id)
+      )
+      ERR-INVALID-INPUT
+    )
+  )
+)
+
+;; Retrieves complete beneficiary profile by ID
+(define-read-only (get-beneficiary (id uint))
+  (match (map-get? beneficiaries { id: id })
+    beneficiary (ok beneficiary)
+    ERR-BENEFICIARY-NOT-FOUND
+  )
+)
+;; DONATION PROCESSING ENGIN
+
+;; Processes secure donation with automatic tracking and fund allocation
+(define-public (donate
+    (beneficiary-id uint)
+    (amount uint)
+  )
+  (let ((beneficiary (unwrap! (get-beneficiary beneficiary-id) ERR-BENEFICIARY-NOT-FOUND)))
+    (if (and
+        (> amount u0)
+        (<= beneficiary-id (var-get beneficiary-count)) ;; Validate beneficiary exists
+        (is-some (map-get? beneficiaries { id: beneficiary-id }))
+      )
+      (match (stx-transfer? amount tx-sender (as-contract tx-sender))
+        success (begin
+          ;; Update beneficiary's received amount
+          (map-set beneficiaries { id: beneficiary-id }
+            (merge beneficiary { received-amount: (+ (get received-amount beneficiary) amount) })
+          )
+          ;; Record donation in immutable ledger
+          (map-set donations { id: (+ (var-get donation-count) u1) } {
+            donor: tx-sender,
+            beneficiary-id: beneficiary-id,
+            amount: amount,
+            timestamp: stacks-block-height,
+          })
+          (var-set donation-count (+ (var-get donation-count) u1))
+          (ok true)
+        )
+        error
+        ERR-INSUFFICIENT-FUNDS
+      )
+      ERR-INVALID-INPUT
+    )
+  )
+)
